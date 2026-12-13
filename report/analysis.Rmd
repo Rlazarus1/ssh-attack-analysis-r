@@ -1,0 +1,328 @@
+---
+title: "Who is attacking my SSH server?"
+subtitle: "Finding attackers in OpenSSH logs with R"
+author: "Amit Lazarus"
+output:
+  github_document:
+    toc: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.path = "figures/", fig.width = 9, fig.height = 4.5, dpi = 110)
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+```
+
+```{r load}
+source("R/load.R")
+library(dplyr)
+library(ggplot2)
+theme_set(theme_minimal(base_size = 12))
+
+train_events <- parse_auth_log("data/train_auth.log")
+test_events  <- parse_auth_log("data/test_auth.log")
+train_labels <- readr::read_csv("data/train_labels.csv", show_col_types = FALSE)
+test_labels  <- readr::read_csv("data/test_labels.csv", show_col_types = FALSE)
+
+train <- ip_features(train_events) |> inner_join(train_labels, by = "ip")
+test  <- ip_features(test_events)  |> inner_join(test_labels,  by = "ip")
+
+actor_colours <- c(
+  normal_user = "#4C78A8", office_nat = "#9ECAE9", fumbling_user = "#72B7B2", key_job = "#54A24B",
+  broken_service = "#9D755D", lost_user = "#BAB0AC",
+  brute_force = "#E45756", low_and_slow = "#F58518",
+  password_spray = "#B279A2", drive_by = "#FF9DA6"
+)
+pct <- function(x) scales::percent(x, accuracy = 1)
+```
+
+## The question
+
+Every server with SSH open to the internet gets a stream of failed logins.
+Most tools decide who is an attacker with one rule: **5 failed logins within
+60 seconds**. This report asks how well that rule works, which attackers it
+misses, which real users it blocks by mistake, and whether a model trained on
+how each IP behaves does better.
+
+## The data
+
+Two weeks of simulated `auth.log` from one server, in the exact format OpenSSH
+writes. Real logs don't say who is an attacker, so the data comes from
+`R/simulate.R`, which mixes real users with four kinds of attacker and keeps a
+label for every IP. Week 1 is used to build the model, week 2 only to test it.
+
+```{r data-summary}
+tibble(
+  Week = c("Train (Dec 1-7)", "Test (Dec 8-14)"),
+  `Login attempts` = c(nrow(train_events), nrow(test_events)),
+  `Failed` = c(sum(train_events$outcome == "failed"), sum(test_events$outcome == "failed")),
+  `Source IPs` = c(nrow(train), nrow(test)),
+  `Malicious IPs` = c(sum(train$malicious), sum(test$malicious))
+) |> knitr::kable()
+```
+
+The actors, and how many IPs of each the training week has:
+
+```{r actors}
+descriptions <- c(
+  normal_user = "Staff logging in during the day, sometimes at night, with the odd typo",
+  office_nat = "Office router: several staff share one public IP",
+  fumbling_user = "Staff who forgot a changed password: 6-9 quick failures, then success",
+  key_job = "Backup job that logs in with an SSH key every hour",
+  broken_service = "Monitoring script with an expired password, retrying on a timer",
+  lost_user = "Someone who tried 2-4 times, failed and gave up",
+  brute_force = "Hundreds of guesses, 1-3 seconds apart",
+  low_and_slow = "One guess every 5-40 minutes for days, to stay under rate limits",
+  password_spray = "A different username almost every try, 10-60 seconds apart",
+  drive_by = "Internet scanner: 1-5 guesses at common accounts, then gone"
+)
+train |>
+  count(actor, malicious) |>
+  mutate(Description = descriptions[actor],
+         Type = ifelse(malicious, "Attacker", "Harmless")) |>
+  arrange(Type, desc(n)) |>
+  select(Type, Actor = actor, IPs = n, Description) |>
+  knitr::kable()
+```
+
+## What the attacks look like
+
+```{r timeline, fig.height = 5}
+train_events |>
+  left_join(train_labels, by = "ip") |>
+  mutate(hour = lubridate::floor_date(time, "hour"),
+         who = ifelse(malicious, "Attackers", "Harmless (staff and scripts)")) |>
+  count(hour, who, outcome) |>
+  ggplot(aes(hour, n, fill = outcome)) +
+  geom_col(width = 3600) +
+  facet_wrap(~who, ncol = 1, scales = "free_y") +
+  scale_fill_manual(values = c(failed = "#E45756", accepted = "#4C78A8")) +
+  labs(title = "Login attempts per hour, training week",
+       x = NULL, y = "Attempts per hour", fill = NULL) +
+  theme(legend.position = "bottom")
+```
+
+Brute force shows up as tall spikes. The slow attackers are the low red
+layer that never stops, which is easy to miss next to the spikes. The harmless
+panel has its own failures too: typos, and a monitoring script with an expired
+password that fails every few minutes for days.
+
+```{r usernames, fig.height = 4}
+train_events |>
+  filter(outcome == "failed") |>
+  left_join(train_labels, by = "ip") |>
+  filter(malicious) |>
+  count(user, sort = TRUE) |>
+  slice_head(n = 12) |>
+  ggplot(aes(n, reorder(user, n))) +
+  geom_col(fill = "#E45756") +
+  labs(title = "Usernames attackers guessed most", x = "Failed attempts", y = NULL)
+```
+
+`root` takes most of the guesses, which is why `PermitRootLogin no` in
+`sshd_config` is one of the first things to set on a new server.
+
+```{r behaviour, fig.height = 5}
+train |>
+  filter(attempts > 1) |>
+  ggplot(aes(median_gap_s, attempts, colour = actor)) +
+  geom_jitter(size = 3, alpha = 0.85, width = 0.05, height = 0.05) +
+  scale_x_log10(labels = scales::label_number(big.mark = ",")) +
+  scale_y_log10() +
+  scale_colour_manual(values = actor_colours) +
+  labs(title = "Each dot is one IP: how often it tried, and how fast",
+       x = "Typical seconds between tries (log scale)",
+       y = "Login attempts in the week (log scale)", colour = NULL,
+       caption = "IPs that tried only once are left out, since they have no gap between tries.")
+```
+
+Attackers spread out along the speed axis. Brute force sits top left (many,
+fast), low-and-slow sits far right (patient). Drive-by scanners and lost users
+sit together bottom left, which hints at where any detector will struggle.
+
+## Baseline: the 5-in-60-seconds rule
+
+```{r rule}
+rule_test <- rule_bruteforce(test_events) |> inner_join(test_labels, by = "ip")
+rule_score <- score_detector(rule_test$malicious, rule_test$rule_flag)
+
+rule_test |>
+  group_by(actor, malicious) |>
+  summarise(IPs = n(), Flagged = sum(rule_flag), .groups = "drop") |>
+  mutate(`Caught or wrongly flagged` = ifelse(malicious, pct(Flagged / IPs), paste(Flagged, "wrongly flagged"))) |>
+  arrange(desc(malicious), actor) |>
+  select(Actor = actor, IPs, Flagged, `Caught or wrongly flagged`) |>
+  knitr::kable()
+```
+
+On the test week the rule catches **`r pct(rule_score$recall)`** of
+attacking IPs. It is good at brute force and nothing else: low-and-slow and
+spraying stay under 5 per minute by design. It also flags every staff member
+who fumbled a password, so those people would be locked out.
+
+## A model that looks at behaviour
+
+For each IP, `R/features.R` works out how it behaves rather than how much
+it did:
+
+```{r feature-table}
+tibble(
+  Feature = MODEL_FEATURES,
+  Meaning = c(
+    "Share of tries that failed",
+    "Different usernames per try (spraying is close to 1)",
+    "Share of tries at usernames that don't exist",
+    "Share of tries at root",
+    "Share of logins with an SSH key",
+    "log10 of the typical seconds between tries",
+    "How regular the timing is (a timer is near 0)",
+    "Most failures inside any 60 seconds",
+    "Most failures inside any hour",
+    "Share of tries between 00:30 and 08:30 India time",
+    "Number of different usernames tried"
+  )
+) |> knitr::kable()
+```
+
+### A single decision tree
+
+A tree is easy to read, so it shows what the data says before trusting a
+bigger model.
+
+```{r tree}
+train$label <- factor(ifelse(train$malicious, "attacker", "harmless"))
+tree <- rpart::rpart(
+  reformulate(MODEL_FEATURES, "label"), data = train, method = "class",
+  control = rpart::rpart.control(minsplit = 6, cp = 0.01)
+)
+tree_pred <- predict(tree, test, type = "class") == "attacker"
+tree_score <- score_detector(test$malicious, tree_pred)
+```
+
+```{r tree-print, echo = FALSE, comment = ""}
+print(tree, digits = 2)
+```
+
+### Random forest
+
+500 trees, each grown on a random sample of IPs and features, voting
+together. The forest is checked only on the test week, which it never saw.
+
+```{r forest}
+set.seed(42)
+forest <- randomForest::randomForest(
+  x = train[MODEL_FEATURES], y = train$label, ntree = 500, importance = TRUE
+)
+test$forest_prob <- predict(forest, test[MODEL_FEATURES], type = "prob")[, "attacker"]
+test$forest_flag <- test$forest_prob >= 0.5
+forest_score <- score_detector(test$malicious, test$forest_flag)
+```
+
+```{r importance, fig.height = 4}
+imp <- randomForest::importance(forest, type = 1)
+tibble(feature = rownames(imp), importance = imp[, 1]) |>
+  ggplot(aes(importance, reorder(feature, importance))) +
+  geom_col(fill = "#4C78A8") +
+  labs(title = "Which features the forest relies on",
+       subtitle = "Drop in accuracy when a feature is shuffled",
+       x = "Mean decrease in accuracy", y = NULL)
+```
+
+## Results on the test week
+
+```{r comparison}
+bind_rows(
+  `5 failures in 60 s rule` = rule_score,
+  `Decision tree` = tree_score,
+  `Random forest` = forest_score,
+  .id = "Detector"
+) |>
+  transmute(Detector,
+            `Attackers caught` = paste0(tp, " of ", tp + fn),
+            `Harmless IPs flagged` = paste0(fp, " of ", fp + tn),
+            Precision = pct(precision), Recall = pct(recall),
+            F1 = round(f1, 2)) |>
+  knitr::kable()
+```
+
+```{r by-actor}
+test |>
+  mutate(rule = rule_test$rule_flag[match(ip, rule_test$ip)],
+         tree = tree_pred) |>
+  group_by(Actor = actor, malicious) |>
+  summarise(IPs = n(),
+            Rule = sum(rule), Tree = sum(tree), Forest = sum(forest_flag),
+            .groups = "drop") |>
+  arrange(desc(malicious), Actor) |>
+  select(-malicious) |>
+  knitr::kable(caption = "IPs flagged, by actor. For attackers higher is better, for harmless actors 0 is best.")
+```
+
+```{r misses}
+misses <- test |>
+  filter(malicious != forest_flag) |>
+  mutate(mistake = ifelse(malicious, "Missed attacker", "Harmless IP flagged")) |>
+  select(mistake, ip, actor, attempts, distinct_users, root_share, forest_prob)
+```
+
+### What the forest still gets wrong
+
+```{r misses-table}
+misses |>
+  mutate(forest_prob = round(forest_prob, 2)) |>
+  rename(Mistake = mistake, IP = ip, Actor = actor, Attempts = attempts,
+         `Usernames` = distinct_users, `Root share` = root_share,
+         `Attacker probability` = forest_prob) |>
+  knitr::kable()
+```
+
+```{r misses-text, results = "asis"}
+if (nrow(misses) == 0) {
+  cat("The forest made no mistakes on this week.\n")
+} else {
+  tries <- unique(range(misses$attempts))
+  cat(sprintf(
+    "Every mistake here is an IP with only %s %s (%s). ",
+    paste(tries, collapse = " to "), ifelse(max(tries) == 1, "try", "tries"),
+    paste(sort(unique(misses$actor)), collapse = " and ")
+  ))
+}
+```
+
+A drive-by scanner that tries `root` twice and a person who tries the wrong
+server twice leave almost the same two log lines, so no detector can separate
+them reliably, and blocking every such IP would lock out staff. The real fix
+is a stronger server rather than a smarter model: with key-only logins
+(`PasswordAuthentication no`) these guesses can't succeed, whoever sends them.
+
+```{r save-flagged}
+test |>
+  transmute(ip, attacker_probability = round(forest_prob, 3),
+            flagged = forest_flag, attempts, failures, distinct_users,
+            first_seen, last_seen) |>
+  arrange(desc(attacker_probability)) |>
+  readr::write_csv("report/flagged_ips_test_week.csv")
+```
+
+## Takeaways
+
+- The common rate-limit rule only catches loud brute force. On this data it
+  misses every low-and-slow and spraying attacker and blocks staff who
+  mistype a password a few times.
+- Looking at behaviour (timing regularity, usernames per try, share of
+  non-existent users) catches the slow and spraying attackers as well, while
+  leaving the fumbling users and the broken monitoring script alone.
+- Attackers that try once can't be judged from one log line. That is a job for
+  server settings, not detection.
+
+## Limits
+
+- The data is simulated. The patterns are based on how these attacks behave in
+  real logs, but a real server will have messier traffic, and the model would
+  need retraining on it.
+- Labels are per IP. Real attackers rotate IPs, so a real system would also
+  group IPs by network or by timing.
+- Only `sshd` lines are used. Firewall and web server logs would add context.
+
+The full list of test-week IPs with their scores is saved to
+`report/flagged_ips_test_week.csv`.

@@ -1,0 +1,5 @@
+.Rhistory
+.RData
+.Rproj.user/
+# HTML preview that rmarkdown makes next to the GitHub report
+report/analysis.html
